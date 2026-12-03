@@ -18,6 +18,7 @@ NAME="${1:-Mac}"
 LABEL="com.energy-dashboard.mac-power"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 STATE="$HOME/.local/share/energy-dashboard/mac-power"
+UV="$(command -v uv)"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$STATE"
 cp "$REPO/scripts/mac_power_recorder.py" "$STATE/mac_power_recorder.py"
@@ -31,7 +32,8 @@ cat > "$PLIST" <<EOF
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
+    <string>$UV</string>
+    <string>run</string><string>--script</string>
     <string>$STATE/mac_power_recorder.py</string>
     <string>--name</string><string>$NAME</string>
     <string>--device-out</string><string>$STATE/device.json</string>

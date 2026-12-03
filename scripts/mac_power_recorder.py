@@ -1,35 +1,15 @@
-#!/usr/bin/env python3
-"""Record this Mac's wall power draw and publish it as a dashboard device.
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14"
+# ///
+"""Record this Mac's wall power and publish it as a dashboard device.
 
-Stdlib only (runs on /usr/bin/python3); Apple Silicon (reads
-AppleSmartBattery's PowerTelemetryData). Meant to run forever under launchd —
-see install_mac_power_agent.sh.
-
-Every SAMPLE_SECONDS it samples the instantaneous wall input power
-(SystemPowerIn + AdapterEfficiencyLoss, mW — 0 whenever on battery, which is
-correct: the wall sees nothing) and appends to monthly CSVs under --state-dir:
-
-    samples/YYYY-MM.csv: timestamp,elapsed_s,wall_w,battery_mah,battery_mv
-
-The process is frozen while the Mac sleeps, so a gap in the samples is the
-sleep record, and asleep the Mac draws nothing from the wall — except to
-charge. So each gap's battery charge gain (mAh × voltage, over
-CHARGE_EFFICIENCY) is logged to
-
-    sleep-charge.csv: gap_start,gap_end,wall_wh,charge_start
-
-with charge_start the moment AC was attached (from `pmset -g log`), and is
-placed from there at SLEEP_CHARGE_W until used up (or across the rest of the
-gap if it doesn't fit).
-
-Every PUBLISH_SECONDS it rewrites --device-out with the dashboard's device
-document (see devices/README.md in this repo): actual kWh per 15-minute slot
-from the first sample until now — sleep included, so the dashboard reads
-missing slots as zero — plus the trailing PATTERN_DAYS-day average as the
-fallback pattern before the readings start.
+Samples SystemPowerIn + AdapterEfficiencyLoss every SAMPLE_SECONDS into
+samples/YYYY-MM.csv. A gap is sleep (0 W) unless the battery gained charge,
+logged to sleep-charge.csv and placed from the AC attach time at
+SLEEP_CHARGE_W. Publishes readings from the first sample until now, plus a
+PATTERN_DAYS average pattern. Runs under launchd (install_mac_power_agent.sh).
 """
-
-from __future__ import annotations
 
 import argparse
 import contextlib
@@ -44,14 +24,12 @@ import time
 
 SAMPLE_SECONDS = 30
 PUBLISH_SECONDS = 15 * 60
-PATTERN_DAYS = 14  # averaging window for the fallback pattern
+PATTERN_DAYS = 14
 CHARGE_EFFICIENCY = 0.85  # wall Wh per battery Wh gained while asleep
-SLEEP_CHARGE_W = 30.0  # assumed wall draw while charging asleep
+SLEEP_CHARGE_W = 30.0
 SLOT = dt.timedelta(minutes=15)
 CHARGE_HEADER = "gap_start,gap_end,wall_wh,charge_start"
 
-# A `pmset -g log` line naming the power source: "2026-11-30 10:18:24 -0500
-# Sleep ... Using Batt (Charge:1%)", "... Using AC(Charge: 4)", "Using BATT".
 POWER_SOURCE = re.compile(
     r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}) [^\n]*Using (AC|Batt|BATT)\b",
     re.MULTILINE,
@@ -76,12 +54,8 @@ def battery_state() -> tuple[float, float | None, float | None]:
 
 
 def charge_start(gap_start: dt.datetime, gap_end: dt.datetime) -> dt.datetime:
-    """When AC was attached during a sleep gap, per `pmset -g log`.
-
-    The first AC mention after the gap's last battery one; gap_start if the
-    gap has no battery mentions or the log can't be read.
-    """
-    log = ""  # unreadable: the gap start is a fine fallback
+    """When AC was attached in a gap, per `pmset -g log`; else gap_start."""
+    log = ""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         log = subprocess.run(
             ["pmset", "-g", "log"],
@@ -246,7 +220,6 @@ def main() -> None:
                 f"{'' if mah is None else mah},{'' if mv is None else mv}",
             )
         elif None not in (prev_mah, prev_mv, mah, mv) and mah > prev_mah:
-            # Slept, and charged meanwhile: that came from the wall.
             wh = (mah - prev_mah) * (prev_mv + mv) / 2e6 / CHARGE_EFFICIENCY
             gap_start = dt.datetime.fromtimestamp(prev_t).astimezone()
             append_row(
@@ -264,7 +237,6 @@ def main() -> None:
         prev_t, prev_mah, prev_mv = now, mah, mv
 
         if now - last_publish >= PUBLISH_SECONDS:
-            # Recording continues whatever goes wrong; the next publish retries.
             with contextlib.suppress(Exception):
                 publish(args.state_dir, args.device_out, args.name)
             last_publish = now

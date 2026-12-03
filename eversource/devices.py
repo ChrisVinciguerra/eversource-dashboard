@@ -1,35 +1,10 @@
-"""Known devices: loads whose usage can be virtually subtracted in the dashboard.
+"""Known devices, subtracted from the meter in 15-minute slots.
 
-A device is one JSON file in devices/*.json describing a power stream in
-15-minute slots:
-
-    {
-      "name": "Fridge",
-      "readings": {                       # actual metered usage (optional)
-        "start": "2026-05-04T16:00",      # coverage window, local wall time
-        "end": "2026-11-01T20:45",
-        "values_kwh": {"2026-11-01T16:00": 0.0123}   # zero slots omitted
-      },
-      "pattern": {"values_kwh": [0.01, 0.02]}        # repeating fallback
-    }
-
-A device with readings is taken at its word: inside the window a missing slot
-means the device drew nothing, and after the window it is assumed off (its
-publisher is asleep, away or unreachable; once awake it republishes and
-corrects history). Before the window, its pattern (kWh per slot, aligned to
-local midnight, so 96 entries describe a day) stands in as a pre-history
-estimate. At least one of the two must be present.
-
-A pattern-only device repeats its pattern indefinitely. Where quarter-hour
-meter data exists, it is instead tracked burst by burst against the meter
-(see fit_patterns), so a cycling appliance is subtracted at the moments it
-actually ran; elsewhere the pattern is aligned to local midnight.
-
-A file may instead carry only {"source": ...} — a local path, an ssh
-"host:path", or an http(s) URL serving the document above.
-refresh_device_sources() re-pulls each source (the page triggers it on open)
-and writes the fetched document back into the file, so it doubles as a cache:
-an unreachable source keeps serving the last successful fetch.
+A devices/*.json document has a name and "readings" and/or "pattern" (see
+devices/README.md). Readings count inside their window (missing = 0) and are
+0 after it; the pattern covers the time before. A pattern-only device is
+tracked burst by burst through the meter where there is one, else aligned to
+midnight. {"source": ...} files are re-pulled and cached in place.
 """
 
 from __future__ import annotations
@@ -44,18 +19,13 @@ import urllib.request
 from .config import DEVICE_ROOT, Json
 from .progress import emit
 
-# Quarter-hour slots per bucket of each interval dataset.
 SLOTS_PER_BUCKET = {"quarter_hour": 1, "hourly": 4, "daily": 96}
 
-# Readings keys and window bounds are local wall time to the minute.
 _KEY_LEN = len("2026-01-01T00:00")
 
 
 def parse_spec(spec: Json) -> Json:
-    """Validate a device document into {"name", "cycle", "readings", "window", …}.
-
-    Raises KeyError/TypeError/ValueError on a malformed document.
-    """
+    """Parse a device document; raises KeyError/TypeError/ValueError."""
     name = str(spec["name"])
     cycle = (
         [float(v) for v in spec["pattern"]["values_kwh"]] if "pattern" in spec else []
@@ -92,7 +62,7 @@ def load_devices() -> list[Json]:
         try:
             spec = json.loads(path.read_text())
             if "source" in spec and not ({"pattern", "readings"} & set(spec)):
-                continue  # remote spec that has never been fetched yet
+                continue
             devices.append(parse_spec(spec))
         except (KeyError, TypeError, ValueError) as error:
             emit(f"skipping device file {path.name}: {error}")
@@ -129,13 +99,7 @@ def _fetch_device_source(source: str) -> Json:
 
 
 def refresh_device_sources() -> bool:
-    """Re-pull every devices/*.json that names a remote source.
-
-    Best effort: an unreachable source (host asleep, network down) keeps the
-    file's cached document from the last successful fetch. Returns whether any
-    file actually changed — the payload cache keys on device file stats, so a
-    changed file is picked up on the next build.
-    """
+    """Re-pull remote sources, keeping the cache on failure; True if any changed."""
     changed = False
     for path in sorted(DEVICE_ROOT.glob("*.json")):
         try:
@@ -147,7 +111,7 @@ def refresh_device_sources() -> bool:
             continue
         try:
             fetched = _fetch_device_source(source)
-            parse_spec(fetched)  # reject malformed documents, keep the cache
+            parse_spec(fetched)
             text = json.dumps({"source": source, **fetched}, indent=2) + "\n"
         except Exception as error:  # noqa: BLE001 -- one bad source must not stop the rest
             emit(f"device source {path.name}: {error}")
@@ -160,9 +124,7 @@ def refresh_device_sources() -> bool:
 
 # ------------------------------------------------------------ pattern fit --
 
-# How far (in slots) a cycle's next burst may land from where the previous one
-# predicts it. One compressor period is ~5 slots; ±2 absorbs real drift while
-# keeping the tracker from jumping onto unrelated loads.
+# Slots a burst may drift from its predicted start.
 FIT_SEARCH = 2
 
 
@@ -186,21 +148,9 @@ def slot_kwh(device: Json, key: str) -> float:
 
 
 def fit_patterns(devices: list[Json], meter: dict[str, float]) -> None:
-    """Track each pattern-only device's cycle through the quarter-hour meter.
+    """Track pattern-only devices through the meter net of readings devices.
 
-    A repeating pattern anchored to midnight drifts against the real
-    appliance (a fridge's compressor period is neither fixed nor a divisor of
-    a day), so the subtraction lands on the wrong slots and the remainder
-    oscillates harder instead of smoothing. Instead, track the appliance
-    burst by burst: around each predicted burst start, find the alignment of
-    the cycle's on-burst that best matches the meter's deviation from a
-    rolling baseline, attribute that deviation (capped) to the device, and
-    predict the next burst one period later. The per-slot result lands on
-    device["fitted"], which slot_kwh prefers over the midnight-anchored cycle.
-
-    The meter is first cleared of every device with readings (a server's
-    suspend/wake step must not read as a compressor burst), and devices are
-    tracked one after another, each claiming only what the previous left.
+    Devices go one at a time, each claiming only what the previous left.
     """
     if not meter:
         return
@@ -222,12 +172,7 @@ def fit_patterns(devices: list[Json], meter: dict[str, float]) -> None:
 def _residuals(
     order: list[int], slots: dict[int, tuple[str, float]]
 ) -> dict[int, float]:
-    """Each slot's draw above a rolling baseline (±1 hour).
-
-    The baseline is the window's lower quartile, not its median: a cycling
-    appliance is *on* for most slots, so the median sits partway up the bumps
-    and would shrink every burst it is later matched against.
-    """
+    """Each slot's draw above the lower quartile of the surrounding ±1 hour."""
     values = [slots[s][1] for s in order]
     resid = {}
     for i, s in enumerate(order):
@@ -243,18 +188,12 @@ def _track_cycle(
     slots: dict[int, tuple[str, float]],
     resid: dict[int, float],
 ) -> dict[str, float]:
-    """Per-slot kWh for one device, tracking its bursts through the meter.
-
-    Consumes what it claims from `resid`.
-    """
+    """Per-slot kWh for one device's bursts; consumes its claims from resid."""
     period = len(cycle)
-    # Rotate the cycle so its on-burst leads, and keep just the burst.
     lead = next((i for i in range(period) if cycle[i] > 0 and cycle[i - 1] == 0), 0)
     burst = [cycle[(lead + j) % period] for j in range(period)]
     while burst and burst[-1] == 0:
         burst.pop()
-    # Slots the device is off stay explicit zeros, so slot_kwh never falls
-    # back to the midnight-anchored cycle inside metered time.
     fitted = {key: 0.0 for key, _ in slots.values()}
     if not sum(burst):
         return fitted
@@ -268,8 +207,7 @@ def _track_cycle(
                 (resid.get(c + j, 0.0) - b) ** 2 for j, b in enumerate(burst)
             ),
         )
-        # Claim the actual residual (a spare slot each side, since runs start
-        # mid-slot), capped so unrelated loads stay out; claims leave resid.
+        # A spare slot each side: runs start mid-slot.
         span = range(best - 1, best + len(burst) + 1)
         take = [min(resid.get(s, 0.0), slot_cap) for s in span]
         trim = min(1.0, cycle_cap / sum(take)) if sum(take) > 0 else 0.0
@@ -290,21 +228,13 @@ def device_entry(
     rate_by_day: dict[str, float] | None,
     cutoff: str | None,
 ) -> Json:
-    """Expand a device's stream onto a dataset's bucket starts.
-
-    Each bucket sums the device's 15-minute slots it spans (see slot_kwh).
-    cutoff is the end of the last actual meter read: the bucket containing it
-    only gets slots up to that point, so subtracting a device from a partial
-    day (or hour) doesn't remove usage that was never metered.
-    """
+    """Sum a device's slots into each bucket, stopping at the last meter read."""
     width = SLOTS_PER_BUCKET[res]
     cutoff_slot = (
         (int(cutoff[11:13]) * 60 + int(cutoff[14:16])) // 15 if cutoff else None
     )
     values = []
     for start in starts:
-        # Slot index from the local time of day in the ISO string, so slots
-        # stay aligned to midnight across DST changes.
         day = start[:10]
         slot = (int(start[11:13]) * 60 + int(start[14:16])) // 15
         slots = width
@@ -328,22 +258,11 @@ def device_entry(
 
 # ------------------------------------------------------------------ overlaps --
 
-# Two slot readings are "the same energy seen by two meters" when they agree
-# within this fraction (meters sample at different moments and sit on opposite
-# sides of the charger's conversion loss).
 OVERLAP_TOLERANCE = 0.3
 
 
 def _overlap_readings(device: Json, other: Json) -> Json | None:
-    """A pseudo-device holding the energy both `device` and `other` metered.
-
-    `device` declares overlaps_with and carries per-port readings (e.g. a
-    charging station); `other` is a load that may draw through one of those
-    ports some of the time (e.g. a laptop that also charges elsewhere). For
-    each 15-minute slot both devices cover, a port whose energy matches the
-    other device's reading within OVERLAP_TOLERANCE is the same energy metered
-    twice; the overlap is the smaller of the two readings.
-    """
+    """A pseudo-device of the energy a port of `device` and `other` both metered."""
     if not device["ports"] or not device["window"] or not other["window"]:
         return None
     lo = max(device["window"][0], other["window"][0])
@@ -380,11 +299,7 @@ def overlap_entries(
     rate_by_day: dict[str, float] | None,
     cutoff: str | None,
 ) -> list[Json]:
-    """Bucketed overlap streams for every overlaps_with pair among `devices`.
-
-    Each entry carries "names" (the pair) so the dashboard can add the overlap
-    back exactly once when both devices are being subtracted together.
-    """
+    """Bucketed overlap streams for every overlaps_with pair, named by the pair."""
     by_name = {device["name"]: device for device in devices}
     entries = []
     for device in devices:

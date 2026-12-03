@@ -163,9 +163,9 @@ load.
 
 To record a Mac as a device (Apple Silicon),
 `scripts/install_mac_power_agent.sh` installs a launchd agent running
-`scripts/mac_power_recorder.py`: it samples the wall input power from the
-battery telemetry once every 30 s, estimates charging that happened while
-asleep from the battery charge delta, and publishes a device document that
+`scripts/mac_power_recorder.py` as a uv script (Python 3.14): it samples the
+wall input power every 30 s, counts sleep as zero except charging (placed from
+when AC was attached), and publishes a device document that
 `devices/mac.json` points at as its source. When the dashboard runs on another
 machine, `scripts/install_mac_power_push.sh` adds a second agent that copies
 that document there every 15 minutes (see `devices/README.md`).

@@ -25,7 +25,7 @@ dev = [
 ]
 
 [tool.ruff.per-file-target-version]
-"scripts/*.py" = "py39"  # launchd runs /usr/bin/python3
+"scripts/*.py" = "py314"  # run by uv as a 3.14 script
 
 [tool.ruff.lint]
 select = ["ALL"]
