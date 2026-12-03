@@ -26,13 +26,17 @@ At least one of `readings` / `pattern` must be present:
 - **`readings`** — the device's *actual metered usage*: kWh per 15-minute slot,
   keyed by the slot's local start time (`YYYY-MM-DDTHH:MM`). Slots where the
   device drew nothing may be omitted — inside the `start`/`end` coverage
-  window, a missing slot means zero.
-- **`pattern`** — a *repeating estimate* used outside the readings window (or
-  always, if there are no readings): kWh per 15-minute slot, repeating
-  indefinitely. A 96-entry list describes one full day; a hand-written
-  `[0.01, 0.02]` describes a half-hour cycle. Where 15-minute meter reads
-  exist the cycle is tracked burst by burst against them, so it is subtracted
-  when the appliance actually ran; elsewhere it is aligned to local midnight.
+  window, a missing slot means zero. After `end` the device counts as off:
+  its publisher is asleep, away or unreachable, and once awake it republishes
+  and extends the window.
+- **`pattern`** — a *repeating estimate*, kWh per 15-minute slot aligned to
+  local midnight: a 96-entry list describes one full day; a hand-written
+  `[0.01, 0.02]` describes a half-hour cycle. With readings, it only covers
+  the time before `start`. Without readings it repeats indefinitely, and
+  where 15-minute meter reads exist the cycle is tracked burst by burst
+  against them (once every device with readings has been taken out of the
+  meter, and each tracked device only claims what the previous one left), so
+  it is subtracted when the appliance actually ran.
 
 A minimal hand-written device is just:
 

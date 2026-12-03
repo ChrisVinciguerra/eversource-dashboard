@@ -131,16 +131,18 @@ full format). The simplest device is a hand-written repeating pattern:
 
 `values_kwh` is the device's kWh in each 15-minute slot; the list repeats
 indefinitely. Where 15-minute meter reads exist, the cycle is tracked burst by
-burst against them, so a cycling appliance is subtracted when it actually ran;
-elsewhere it is aligned to local midnight (so a 96-entry list describes one
-full day). The dashboard can virtually subtract each device's usage — and its
+burst against them (after taking out every self-measuring device below), so a
+cycling appliance is subtracted when it actually ran; elsewhere it is aligned
+to local midnight (so a 96-entry list describes one full day). The dashboard can virtually subtract each device's usage — and its
 cost, at the billing period's effective rate — letting you see what's left
 after the loads you already understand.
 
 A device that actually measures itself can carry `readings` instead: actual
 kWh per 15-minute slot keyed by local start time, with a coverage window.
 Inside the window the dashboard subtracts what the device really drew (a
-missing slot means it was off); outside it, the `pattern` fallback applies.
+missing slot means it was off). Before the window the `pattern`, aligned to
+local midnight, stands in as an estimate; after it the device counts as off,
+since a device that is awake republishes and extends its window.
 
 A device file can also point at a remote source instead of carrying the data:
 

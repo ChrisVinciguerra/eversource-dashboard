@@ -184,13 +184,12 @@ def build_payload() -> Json:
     bills = data.get("bills")
     devices = load_devices()
     # End of the last actual read (finest dataset wins), capping the device
-    # patterns so partial buckets don't over-subtract.
+    # streams so partial buckets don't over-subtract.
     finest = next((data[n] for n in reversed(INTERVAL_DATASETS) if n in data), None)
     cutoff = str(finest["end"].max()) if finest is not None else None
 
-    # The whole-house quarter-hour signal. Device patterns are fitted onto it,
-    # so cycling appliances are subtracted when (and as hard as) they really
-    # ran, and the known big appliances' runs are read off its shape.
+    # Whole-house quarter-hour signal: cycling devices are tracked through it
+    # and the big appliances' runs are read off its shape.
     quarter = data.get("quarter_hour")
     meter: dict[str, float] = {}
     if quarter is not None and unit_of(quarter) == "kWh":

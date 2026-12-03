@@ -13,11 +13,16 @@ A device is one JSON file in devices/*.json describing a power stream in
       "pattern": {"values_kwh": [0.01, 0.02]}        # repeating fallback
     }
 
-Inside the readings window, a missing slot means the device drew nothing.
-Outside it (and when there are no readings at all), "pattern" is used: kWh per
-slot, repeating indefinitely. At least one of the two must be present. Where
-quarter-hour meter data exists, the pattern is tracked burst by burst against
-it (see fit_patterns), so a cycling appliance is subtracted at the moments it
+A device with readings is taken at its word: inside the window a missing slot
+means the device drew nothing, and after the window it is assumed off (its
+publisher is asleep, away or unreachable; once awake it republishes and
+corrects history). Before the window, its pattern (kWh per slot, aligned to
+local midnight, so 96 entries describe a day) stands in as a pre-history
+estimate. At least one of the two must be present.
+
+A pattern-only device repeats its pattern indefinitely. Where quarter-hour
+meter data exists, it is instead tracked burst by burst against the meter
+(see fit_patterns), so a cycling appliance is subtracted at the moments it
 actually ran; elsewhere the pattern is aligned to local midnight.
 
 A file may instead carry only {"source": ...} — a local path, an ssh
@@ -167,8 +172,21 @@ def _abs_slot(key: str) -> int:
     return day * 96 + (int(key[11:13]) * 60 + int(key[14:16])) // 15
 
 
+def slot_kwh(device: Json, key: str) -> float:
+    """One device's kWh in the quarter-hour slot starting at local time `key`."""
+    cycle: list[float] = device["cycle"]
+    window: tuple[str, str] | None = device["window"]
+    if window is not None and key >= window[0]:
+        return device["readings"].get(key, 0.0) if key < window[1] else 0.0
+    if window is None and (fit := device.get("fitted", {}).get(key)) is not None:
+        return fit
+    if not cycle:
+        return 0.0
+    return cycle[(int(key[11:13]) * 4 + int(key[14:16]) // 15) % len(cycle)]
+
+
 def fit_patterns(devices: list[Json], meter: dict[str, float]) -> None:
-    """Fit each pattern device's cycle onto the metered quarter-hour data.
+    """Track each pattern-only device's cycle through the quarter-hour meter.
 
     A repeating pattern anchored to midnight drifts against the real
     appliance (a fridge's compressor period is neither fixed nor a divisor of
@@ -178,17 +196,27 @@ def fit_patterns(devices: list[Json], meter: dict[str, float]) -> None:
     the cycle's on-burst that best matches the meter's deviation from a
     rolling baseline, attribute that deviation (capped) to the device, and
     predict the next burst one period later. The per-slot result lands on
-    device["fitted"], which device_entry prefers over the midnight-anchored
-    cycle; slots without meter data keep the plain cycle.
+    device["fitted"], which slot_kwh prefers over the midnight-anchored cycle.
+
+    The meter is first cleared of every device with readings (a server's
+    suspend/wake step must not read as a compressor burst), and devices are
+    tracked one after another, each claiming only what the previous left.
     """
     if not meter:
         return
-    slots = {_abs_slot(key): (key, value) for key, value in meter.items()}
+    measured = [device for device in devices if device["window"] is not None]
+    slots = {
+        _abs_slot(key): (key, value - sum(slot_kwh(d, key) for d in measured))
+        for key, value in meter.items()
+    }
     order = sorted(slots)
     resid = _residuals(order, slots)
-    for device in devices:
-        if device["cycle"]:
-            device["fitted"] = _track_cycle(device["cycle"], order, slots, resid)
+    for device in sorted(devices, key=lambda d: d["name"]):
+        if device["window"] is not None or not device["cycle"]:
+            continue
+        device["fitted"] = fitted = _track_cycle(device["cycle"], order, slots, resid)
+        for s, (key, value) in slots.items():
+            slots[s] = (key, value - fitted[key])
 
 
 def _residuals(
@@ -215,14 +243,17 @@ def _track_cycle(
     slots: dict[int, tuple[str, float]],
     resid: dict[int, float],
 ) -> dict[str, float]:
-    """Per-slot kWh for one device, tracking its bursts through the meter."""
+    """Per-slot kWh for one device, tracking its bursts through the meter.
+
+    Consumes what it claims from `resid`.
+    """
     period = len(cycle)
     # Rotate the cycle so its on-burst leads, and keep just the burst.
     lead = next((i for i in range(period) if cycle[i] > 0 and cycle[i - 1] == 0), 0)
     burst = [cycle[(lead + j) % period] for j in range(period)]
     while burst and burst[-1] == 0:
         burst.pop()
-    # Slots the device is off stay explicit zeros, so device_entry never falls
+    # Slots the device is off stay explicit zeros, so slot_kwh never falls
     # back to the midnight-anchored cycle inside metered time.
     fitted = {key: 0.0 for key, _ in slots.values()}
     if not sum(burst):
@@ -237,16 +268,17 @@ def _track_cycle(
                 (resid.get(c + j, 0.0) - b) ** 2 for j, b in enumerate(burst)
             ),
         )
-        # Attribute the actual residual over the burst's window (one spare
-        # slot for longer runs) rather than the template's shape, so flat-top
-        # or stretched compressor runs come out whole. Per-slot and per-cycle
-        # caps keep unrelated loads (a kettle during a burst) out.
-        take = [min(resid.get(best + j, 0.0), slot_cap) for j in range(len(burst) + 1)]
+        # Claim the actual residual (a spare slot each side, since runs start
+        # mid-slot), capped so unrelated loads stay out; claims leave resid.
+        span = range(best - 1, best + len(burst) + 1)
+        take = [min(resid.get(s, 0.0), slot_cap) for s in span]
         trim = min(1.0, cycle_cap / sum(take)) if sum(take) > 0 else 0.0
-        for j, amount in enumerate(take):
-            if (slot := slots.get(best + j)) is not None:
+        for s, amount in zip(span, take, strict=True):
+            if (slot := slots.get(s)) is not None:
                 key, value = slot
-                fitted[key] = round(min(amount * trim, max(value, 0.0)), 6)
+                claim = min(amount * trim, max(value - fitted[key], 0.0))
+                fitted[key] = round(fitted[key] + claim, 6)
+                resid[s] -= claim
         expected = best + period
     return fitted
 
@@ -260,17 +292,11 @@ def device_entry(
 ) -> Json:
     """Expand a device's stream onto a dataset's bucket starts.
 
-    Each bucket sums the device's 15-minute slots it spans: the actual reading
-    where the readings window covers the slot (absent reading = device off),
-    the repeating pattern elsewhere. cutoff is the end of the last actual
-    meter read: the bucket containing it only gets slots up to that point, so
-    subtracting a device from a partial day (or hour) doesn't remove usage
-    that was never metered.
+    Each bucket sums the device's 15-minute slots it spans (see slot_kwh).
+    cutoff is the end of the last actual meter read: the bucket containing it
+    only gets slots up to that point, so subtracting a device from a partial
+    day (or hour) doesn't remove usage that was never metered.
     """
-    cycle: list[float] = device["cycle"]
-    readings: dict[str, float] = device["readings"]
-    window: tuple[str, str] | None = device["window"]
-    fitted: dict[str, float] = device.get("fitted", {})
     width = SLOTS_PER_BUCKET[res]
     cutoff_slot = (
         (int(cutoff[11:13]) * 60 + int(cutoff[14:16])) // 15 if cutoff else None
@@ -284,16 +310,10 @@ def device_entry(
         slots = width
         if cutoff_slot is not None and day == cutoff[:10]:
             slots = max(0, min(width, cutoff_slot - slot))
-        total = 0.0
-        for k in range(slots):
-            s = slot + k
-            key = f"{day}T{s // 4:02d}:{s % 4 * 15:02d}"
-            if window and window[0] <= key < window[1]:
-                total += readings.get(key, 0.0)
-            elif (fit := fitted.get(key)) is not None:
-                total += fit
-            elif cycle:
-                total += cycle[s % len(cycle)]
+        total = sum(
+            slot_kwh(device, f"{day}T{s // 4:02d}:{s % 4 * 15:02d}")
+            for s in range(slot, slot + slots)
+        )
         values.append(round(total, 6))
     entry: Json = {"name": device["name"], "starts": starts, "values": values}
     if rate_by_day:

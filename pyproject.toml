@@ -24,6 +24,9 @@ dev = [
     "ruff>=0.17.6",
 ]
 
+[tool.ruff.per-file-target-version]
+"scripts/*.py" = "py39"  # launchd runs /usr/bin/python3
+
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = [
