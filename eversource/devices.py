@@ -2,9 +2,10 @@
 
 A devices/*.json document has a name and "readings" and/or "pattern" (see
 devices/README.md). Readings count inside their window (missing = 0) and are
-0 after it; the pattern covers the time before. A pattern-only device is
-tracked burst by burst through the meter where there is one, else aligned to
-midnight. {"source": ...} files are re-pulled and cached in place.
+0 after it; the pattern covers the time before. Readings never claim more
+than the meter recorded. A pattern-only device is tracked burst by burst
+through the meter where there is one, else aligned to midnight.
+{"source": ...} files are re-pulled and cached in place.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ def parse_spec(spec: Json) -> Json:
         "window": window,
         "ports": ports,
         "fitted": {},
+        "capped": {},
         "overlaps_with": [overlaps] if isinstance(overlaps, str) else list(overlaps),
     }
 
@@ -139,12 +141,38 @@ def slot_kwh(device: Json, key: str) -> float:
     cycle: list[float] = device["cycle"]
     window: tuple[str, str] | None = device["window"]
     if window is not None and key >= window[0]:
-        return device["readings"].get(key, 0.0) if key < window[1] else 0.0
+        if key >= window[1]:
+            return 0.0
+        if (cap := device.get("capped", {}).get(key)) is not None:
+            return cap
+        return device["readings"].get(key, 0.0)
     if window is None and (fit := device.get("fitted", {}).get(key)) is not None:
         return fit
     if not cycle:
         return 0.0
     return cycle[(int(key[11:13]) * 4 + int(key[14:16]) // 15) % len(cycle)]
+
+
+def cap_to_meter(devices: list[Json], meter: dict[str, float]) -> None:
+    """Scale measured devices down where together they exceed the meter.
+
+    The meter is the whole house, so a reading above it is a bad sample (a
+    counter reset read as a wrap); it can claim at most what was recorded.
+    """
+    measured = [device for device in devices if device["window"] is not None]
+    for key, value in meter.items():
+        claims = [
+            (device, slot_kwh(device, key))
+            for device in measured
+            if device["window"][0] <= key < device["window"][1]
+        ]
+        total = sum(claim for _, claim in claims)
+        if total <= max(value, 0.0):
+            continue
+        scale = max(value, 0.0) / total
+        for device, claim in claims:
+            if claim > 0:
+                device["capped"][key] = round(claim * scale, 6)
 
 
 def fit_patterns(devices: list[Json], meter: dict[str, float]) -> None:

@@ -21,7 +21,13 @@ from .config import (
     Json,
     NoExports,
 )
-from .devices import device_entry, fit_patterns, load_devices, overlap_entries
+from .devices import (
+    cap_to_meter,
+    device_entry,
+    fit_patterns,
+    load_devices,
+    overlap_entries,
+)
 from .flags import compute_flags
 from .loads import detect_loads
 from .progress import emit
@@ -197,6 +203,7 @@ def build_payload() -> Json:
             if pd.notna(value):
                 key = str(start)[:16]
                 meter[key] = meter.get(key, 0.0) + float(value)
+        cap_to_meter(devices, meter)
         fit_patterns(devices, meter)
 
     intervals: Json = {}

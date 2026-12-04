@@ -28,7 +28,9 @@ At least one of `readings` / `pattern` must be present:
   device drew nothing may be omitted — inside the `start`/`end` coverage
   window, a missing slot means zero. After `end` the device counts as off:
   its publisher is asleep, away or unreachable, and once awake it republishes
-  and extends the window.
+  and extends the window. The meter caps them: in a slot where the measured
+  devices together exceed what the meter recorded (a bad sample), they are
+  scaled down to it.
 - **`pattern`** — a *repeating estimate*, kWh per 15-minute slot aligned to
   local midnight: a 96-entry list describes one full day; a hand-written
   `[0.01, 0.02]` describes a half-hour cycle. With readings, it only covers
