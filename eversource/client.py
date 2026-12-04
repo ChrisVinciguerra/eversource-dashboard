@@ -274,9 +274,11 @@ class Client:
             self._reauth()
             data = self.es_get(path)
         if not data or not data.get("jwtToken"):
-            raise SessionExpired(
+            # A fresh sign-in just succeeded, so this is Eversource, not the
+            # session: retrying later fixes it, asking for the password doesn't.
+            raise CliError(
                 f"Eversource returned no Opower token for account "
-                f"{billing_account}. {RELOGIN_HINT}"
+                f"{billing_account}, even after a fresh sign-in; will retry."
             )
         token = data["jwtToken"]
         payload = json.loads(

@@ -29,6 +29,7 @@ from ..auth import credentials, login
 from ..config import (
     EXPORT_GLOB,
     EXPORT_ROOT,
+    BadCredentials,
     CliError,
     Json,
     NoExports,
@@ -75,6 +76,8 @@ class Job:
     log: list[str] = field(default_factory=list)
     error: str | None = None
     needs_login: bool = False
+    # The sign-in failed on the password itself, not on Eversource's side.
+    bad_credentials: bool = False
     # A one-line outcome worth showing once the job is done (an update that
     # found nothing new).
     note: str | None = None
@@ -91,6 +94,7 @@ class Job:
             "log": self.log,
             "error": self.error,
             "needs_login": self.needs_login,
+            "bad_credentials": self.bad_credentials,
             "note": self.note,
             "needs_mfa": self.mfa_prompt is not None and self._mfa_code is None,
             "mfa_prompt": self.mfa_prompt,
@@ -160,6 +164,9 @@ def _run_job(job: Job, target: Callable[[Job], None]) -> None:
         target(job)
     except SessionExpired as error:
         job.needs_login = True
+        job.error = str(error)
+    except BadCredentials as error:
+        job.bad_credentials = True
         job.error = str(error)
     except CliError as error:
         job.error = str(error)

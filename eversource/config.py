@@ -77,6 +77,10 @@ class SessionExpired(CliError):
     """No usable session, and it could not be renewed without the password."""
 
 
+class BadCredentials(CliError):
+    """Eversource or Okta rejected the username/password themselves."""
+
+
 class MfaRequired(CliError):
     """Okta wants a second factor and no way to ask for the code was given."""
 

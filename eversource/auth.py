@@ -47,6 +47,7 @@ from .config import (
     OKTA_REDIRECT_URI,
     OKTA_SCOPES,
     UA,
+    BadCredentials,
     CliError,
     Config,
     MfaRequired,
@@ -270,7 +271,7 @@ def _eversource_signin(session: requests.Session, username: str, password: str) 
     body = response.json()
     if not body.get("IsSuccess"):
         messages = " ".join(str(v) for v in (body.get("Errors") or {}).values())
-        raise CliError(
+        raise BadCredentials(
             "Eversource rejected the sign-in: "
             f"{re.sub(r'<[^>]+>', '', messages).strip() or 'unknown error'}"
         )
@@ -326,7 +327,7 @@ def _session_token(
     )
     if response.status_code in (401, 403):
         detail = response.json().get("errorSummary", response.reason)
-        raise CliError(f"Okta rejected the credentials: {detail}")
+        raise BadCredentials(f"Okta rejected the credentials: {detail}")
     response.raise_for_status()
     state = response.json()
 

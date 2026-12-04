@@ -1306,8 +1306,10 @@ async function pollJob() {
           setBanner({ text: "Your Eversource session has expired.", login: true });
           openLogin();
         } else if (job.error) {
-          setBanner({ text: job.error, error: true });
-          if (job.kind === "login") openLogin(job.error);
+          // Only a rejected password is worth asking for; anything else is
+          // Eversource's side, and the automatic pull retries it.
+          setBanner({ text: job.error, error: true, login: job.kind === "login" });
+          if (job.bad_credentials) openLogin(job.error);
         } else {
           setBanner({});
           if (job.kind === "login") startUpdate();
