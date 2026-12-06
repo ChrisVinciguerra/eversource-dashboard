@@ -233,8 +233,26 @@ def _store_tokens(cfg: Config, payload: dict) -> OktaTokens:
 # -------------------------------------------------------- the login itself --
 
 
+def _maintenance_notice(page_html: str) -> str | None:
+    """Eversource's own wording if it served its maintenance page, else None."""
+    if not re.search(r"<title>[^<]*Maintenance Page", page_html, re.IGNORECASE):
+        return None
+    alert = re.search(
+        r"<p>\s*Maintenance alert:(.*?)</p>", page_html, re.IGNORECASE | re.DOTALL
+    )
+    if not alert:
+        return "Eversource is down for maintenance — try again later."
+    text = " ".join(html.unescape(re.sub(r"<[^>]+>", "", alert.group(1))).split())
+    # Drop the "... to try again or download our mobile app." pitch.
+    pitch = r"\s+or\s+download our mobile app\.?$"
+    text = re.sub(pitch, ".", text, flags=re.IGNORECASE)
+    return f"Eversource is down for maintenance: {text}"
+
+
 def _form_token(page_html: str) -> str:
     """Pull the antiforgery token out of the sign-in page's React props."""
+    if notice := _maintenance_notice(page_html):
+        raise CliError(notice)
     match = re.search(r"formToken&quot;:&quot;([^&]+)&quot;", page_html) or re.search(
         r'"formToken"\s*:\s*"([^"]+)"', html.unescape(page_html)
     )
