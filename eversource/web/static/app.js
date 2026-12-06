@@ -316,6 +316,44 @@ function typicalCycleLen(bills) {
   return lens.length ? lens[Math.floor(lens.length / 2)] : 30;
 }
 
+// Eversource Eastern Mass. reads meters on a published yearly schedule
+// (eversource.com/docs/default-source/energy-supply/<year>-ema-read-bill-schedule.pdf).
+// Read cycles 01-21 rotate through the read days without a break, so a meter
+// is read again exactly 21 read days after its last read. Read days are
+// weekdays, less Eversource holidays and "open" days, plus the odd Saturday.
+// Extend `until`, `skip` and `extra` from each new year's PDF.
+const READ_SCHEDULE = {
+  from: "2025-12-01",
+  until: "2028-01-31",
+  skip: new Set([
+    "2025-12-25",
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-20", "2026-05-25", "2026-07-17",
+    "2026-09-07", "2026-10-12", "2026-11-11", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-04-19", "2027-05-31", "2027-08-27",
+    "2027-09-06", "2027-10-01", "2027-10-11", "2027-11-11", "2027-11-25",
+    "2028-01-17",
+  ]),
+  extra: new Set(["2026-01-03", "2026-02-21", "2026-12-12", "2027-02-20", "2027-10-30"]),
+};
+
+function isReadDay(day) {
+  const wd = dayDate(day).getDay();
+  return READ_SCHEDULE.extra.has(day) || (wd !== 0 && wd !== 6 && !READ_SCHEDULE.skip.has(day));
+}
+
+// The scheduled read after the one on `lastRead`, or null off the schedule.
+function nextScheduledRead(lastRead) {
+  const { from, until } = READ_SCHEDULE;
+  if (lastRead < from || !isReadDay(lastRead)) return null;
+  let day = lastRead;
+  for (let n = 0; n < 21; ) {
+    day = addDays(day, 1);
+    if (day > until) return null;
+    if (isReadDay(day)) n++;
+  }
+  return day;
+}
+
 // The overview's pages, newest first: the running (unbilled) cycle, then one
 // window per bill. Without bills, calendar months.
 function cycleWindows() {
@@ -399,7 +437,11 @@ function cycleFacts() {
   if (!days.length) return null;
   const bills = meteredBills();
   const lastBill = bills[bills.length - 1] || null;
-  const cycleLen = typicalCycleLen(bills);
+  // A bill's last day is its read day, so the running cycle closes on the
+  // next scheduled read; off the schedule, after the usual cycle length.
+  const scheduled = nextScheduledRead(addDays(win.start, -1));
+  const endEst = scheduled || addDays(win.start, typicalCycleLen(bills) - 1);
+  const cycleLen = daysBetween(win.start, endEst) + 1;
   const elapsed = daysBetween(win.start, days[days.length - 1].day) + 1;
   const usage = days.reduce((s, d) => s + d.value, 0);
   const cost = days.some((d) => d.hasCost) ? days.reduce((s, d) => s + d.cost, 0) : null;
@@ -409,9 +451,9 @@ function cycleFacts() {
   const projUsage = paced > 0 ? (usage / paced) * cycleLen : null;
   const rate = lastBill ? lastBill.total_amount_usd / lastBill.usage : null;
   return {
-    win, elapsed, cycleLen,
+    win, elapsed, cycleLen, scheduled: !!scheduled,
     daysLeft: Math.max(0, cycleLen - elapsed),
-    endEst: addDays(win.start, cycleLen - 1),
+    endEst,
     usage, cost, projUsage,
     projCost: projUsage != null && rate != null ? projUsage * rate : null,
     vsLastPct: projUsage != null && lastBill ? ((projUsage - lastBill.usage) / lastBill.usage) * 100 : null,
@@ -672,11 +714,11 @@ function renderReadout(win, facts, prev) {
   $("cycle-next").disabled = state.cycleIdx <= 0;
 
   const due = facts && facts.daysLeft > 0;
-  $("closes").innerHTML = due ? `Closes about <b>${esc(fmtDay(facts.endEst, long))}</b>`
+  $("closes").innerHTML = due ? `Closes ${facts.scheduled ? "" : "about "}<b>${esc(fmtDay(facts.endEst, long))}</b>`
     : facts ? "Due to close <b>any day now</b>"
     : `Closed <b>${esc(fmtDay(win.end, { ...long, year: "numeric" }))}</b>`;
   $("closes-sub").textContent = due
-    ? `${facts.daysLeft} ${facts.daysLeft === 1 ? "day" : "days"} left · day ${facts.elapsed} of about ${facts.cycleLen}`
+    ? `${facts.daysLeft} ${facts.daysLeft === 1 ? "day" : "days"} left · day ${facts.elapsed} of ${facts.scheduled ? "" : "about "}${facts.cycleLen}`
     : facts ? `day ${facts.elapsed} · cycles usually run about ${facts.cycleLen}`
     : `${len} days`;
 
