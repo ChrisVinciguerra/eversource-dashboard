@@ -503,6 +503,18 @@ const shortLoad = (name) => name.replace("space ", "").replace("window ", "");
 const pad2 = (n) => String(n).padStart(2, "0");
 const median = (xs) => (xs.length ? xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)] : 0);
 
+function localToday() {
+  const now = new Date();
+  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+}
+
+// The running cycle has no bill yet: before its read day the bill closes;
+// on or after it the meter has been read and the bill is still to post.
+function closeMark(win, closeDay, today) {
+  if (!win.current) return "<i>bill </i>closed";
+  return closeDay > today ? "<i>bill </i>closes" : "<i>meter </i>read";
+}
+
 function renderCalendar(win, facts) {
   const cost = state.metric === "cost";
   const unit = intervalFor("daily").unit;
@@ -513,8 +525,7 @@ function renderCalendar(win, facts) {
   const newest = dayList().at(-1);
   const covered = dayCoverage(newest) * 24;
   const partial = win.current && covered < 24 ? newest : null;
-  const now = new Date();
-  const today = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+  const today = localToday();
   // Shading is relative to the cycle's own typical day and saturates at 2.5×
   // it, so one extreme day doesn't wash out the difference between the rest.
   const full = 2.5 * median([...days.values()]
@@ -544,7 +555,7 @@ function renderCalendar(win, facts) {
       if (flags.some((f) => (f.end_date || f.date) === day)) cls.push("flag-z");
     }
     // One note per cell: the cycle's ends, else how far today's reads go.
-    const mark = day === end ? `<i>bill </i>${end > win.end ? "closes" : "closed"}`
+    const mark = day === (facts ? facts.endEst : end) ? closeMark(win, facts ? facts.endEst : end, today)
       : day === win.start ? "day 1"
       : day === partial ? `<i>to </i>${esc(clockLabel(`${pad2(Math.floor(covered))}:${pad2(Math.round((covered % 1) * 60))}`))}` : "";
     const ran = [...new Set(loadsOn(day).map((l) => shortLoad(l.name)))];
@@ -713,12 +724,19 @@ function renderReadout(win, facts, prev) {
   $("cycle-prev").disabled = state.cycleIdx >= wins.length - 1;
   $("cycle-next").disabled = state.cycleIdx <= 0;
 
+  const today = localToday();
   const due = facts && facts.daysLeft > 0;
+  // On a scheduled read day or after it, the meter is (being) read and the
+  // bill only has to post; off the schedule the closing day is a guess.
+  const read = facts && !due && facts.scheduled;
   $("closes").innerHTML = due ? `Closes ${facts.scheduled ? "" : "about "}<b>${esc(fmtDay(facts.endEst, long))}</b>`
+    : read ? (facts.endEst === today ? "Meter read <b>today</b>"
+      : `Meter read <b>${esc(fmtDay(facts.endEst, long))}</b>`)
     : facts ? "Due to close <b>any day now</b>"
     : `Closed <b>${esc(fmtDay(win.end, { ...long, year: "numeric" }))}</b>`;
   $("closes-sub").textContent = due
     ? `${facts.daysLeft} ${facts.daysLeft === 1 ? "day" : "days"} left · day ${facts.elapsed} of ${facts.scheduled ? "" : "about "}${facts.cycleLen}`
+    : read ? `bill posts in a few days · ${facts.cycleLen}-day cycle`
     : facts ? `day ${facts.elapsed} · cycles usually run about ${facts.cycleLen}`
     : `${len} days`;
 
