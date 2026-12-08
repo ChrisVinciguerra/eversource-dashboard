@@ -208,6 +208,13 @@ class Client:
                 allow_redirects=False,
                 timeout=60,
             )
+            # A 5xx is Eversource's side: signing in again cannot fix it, and
+            # calling it a lapsed session makes the web UI re-auth in a loop.
+            if response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR:
+                raise CliError(
+                    f"Eversource is having trouble (API returned "
+                    f"{response.status_code}); will retry."
+                )
             # A lapsed ASP.NET session shows up as a 401/403, or as the login
             # page served with a 200 in place of the JSON that was asked for.
             stale = response.status_code in (401, 403) or (

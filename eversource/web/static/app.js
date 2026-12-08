@@ -1355,7 +1355,10 @@ async function pollJob() {
         } else {
           setBanner({});
           if (job.kind === "login") startUpdate();
-          else await loadData();
+          else {
+            autoReauthed = false;
+            await loadData();
+          }
           // An update that found nothing says so, briefly, rather than
           // leaving an unchanged page to speak for it.
           if (job.note) {
@@ -1390,10 +1393,15 @@ async function startUpdate() {
 
 /* -------------------------------------------------------------- sign-in --- */
 
+// One silent re-auth per failure streak: if the update still says the session
+// expired right after it, signing in again won't help, so ask instead of looping.
+let autoReauthed = false;
+
 async function openLogin(error) {
   const session = await getJson("/api/session");
   // Credentials are already saved: re-auth needs nothing from the user.
-  if (session.ready && !error) {
+  if (session.ready && !error && !autoReauthed) {
+    autoReauthed = true;
     startLogin({});
     return;
   }
