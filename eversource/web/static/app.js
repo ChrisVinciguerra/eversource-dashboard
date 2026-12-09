@@ -354,45 +354,48 @@ function nextScheduledRead(lastRead) {
   return day;
 }
 
-// The overview's pages, newest first: the running (unbilled) cycle, then one
-// window per bill. Without bills, calendar months.
+// The overview's pages, newest first. Each is one billing cycle, `start` to
+// `end` inclusive, and either carries its posted `bill` or is still to be
+// billed. Bills are fact; after the newest one, each cycle ends on the next
+// read on the published schedule — a read ends its cycle whether or not the
+// bill has posted, so the day after a read is day 1 of the next cycle. When
+// the bill posts, its own dates replace the scheduled ones. Off the schedule,
+// one cycle of the usual length is `guess`ed; once the data outruns the guess
+// it is `overdue` and stretches to the newest day. Without bills, calendar
+// months. Only cycles with data are pages.
+let cyclesMemo = { data: undefined, list: [] };
 function cycleWindows() {
+  if (cyclesMemo.data !== state.data) cyclesMemo = { data: state.data, list: buildCycles() };
+  return cyclesMemo.list;
+}
+
+function buildCycles() {
   const days = dailyTotals();
   if (!days.length) return [];
   const lastDay = days[days.length - 1].day;
   const bills = meteredBills();
-  const wins = [];
+  const list = [];
   if (bills.length) {
-    // Bill periods are end-exclusive (each period_end is the next
-    // period_start), so a bill's last day is period_end - 1 and the running
-    // cycle starts on the newest period_end itself.
-    const newest = bills[bills.length - 1];
-    const start = newest.period_end;
-    if (start <= lastDay) {
-      wins.push({ start, end: lastDay, current: true, label: "This cycle" });
-    }
-    for (let i = bills.length - 1; i >= 0; i--) {
-      const b = bills[i];
-      const end = addDays(b.period_end, -1);
-      wins.push({
-        start: b.period_start,
-        end,
-        bill: b,
-        label: `Cycle ending ${fmtDay(end)}`,
-      });
+    // Bill periods are end-exclusive: each period_end is the next
+    // period_start, and a bill's last day (its read day) is period_end - 1.
+    for (const bill of bills) list.push({ start: bill.period_start, end: addDays(bill.period_end, -1), bill });
+    for (let start = bills[bills.length - 1].period_end; start <= lastDay; ) {
+      const read = nextScheduledRead(addDays(start, -1));
+      if (!read) {
+        const guess = addDays(start, typicalCycleLen(bills) - 1);
+        const overdue = guess < lastDay;
+        list.push({ start, end: overdue ? lastDay : guess, guess: true, overdue });
+        break;
+      }
+      list.push({ start, end: read });
+      start = addDays(read, 1);
     }
   } else {
-    const months = [...new Set(days.map((d) => d.day.slice(0, 7)))].sort().reverse();
-    for (const m of months) {
-      wins.push({
-        start: m + "-01",
-        end: addDays(addDays(m + "-01", 32).slice(0, 7) + "-01", -1),
-        label: dayDate(m + "-15").toLocaleString("en-US", { month: "long", year: "numeric" }),
-        current: m === lastDay.slice(0, 7),
-      });
+    for (const m of new Set(days.map((d) => d.day.slice(0, 7)))) {
+      list.push({ start: m + "-01", end: addDays(addDays(m + "-01", 32).slice(0, 7) + "-01", -1) });
     }
   }
-  return wins.filter((w) => days.some((d) => d.day >= w.start && d.day <= w.end));
+  return list.filter((c) => days.some((d) => d.day >= c.start && d.day <= c.end)).reverse();
 }
 
 function currentWin() {
@@ -401,6 +404,10 @@ function currentWin() {
   state.cycleIdx = Math.min(state.cycleIdx, wins.length - 1);
   return wins[state.cycleIdx];
 }
+
+const cycleLen = (win) => daysBetween(win.start, win.end) + 1;
+// Still accruing: no bill, and its end not yet passed (or not known).
+const isRunning = (win, today = localToday()) => !win.bill && (win.overdue || win.end >= today);
 
 const windowDays = (win) =>
   dailyTotals().filter((d) => d.day >= win.start && d.day <= win.end);
@@ -427,38 +434,24 @@ function dayCoverage(day) {
   return frac || 1;
 }
 
-// Pace facts for the running cycle: how far in, the projection, and the
-// comparison against the last billed cycle.
-function cycleFacts() {
-  const wins = cycleWindows();
-  const win = wins.find((w) => w.current);
-  if (!win) return null;
+// A cycle's figures: metered so far, and where it lands — the bill when it
+// has one, else the meter's pace carried to the cycle's end and priced at
+// the newest bill's effective rate. With the cycle's data all in, the
+// projection is simply what was metered.
+function cycleFacts(win) {
   const days = windowDays(win);
-  if (!days.length) return null;
-  const bills = meteredBills();
-  const lastBill = bills[bills.length - 1] || null;
-  // A bill's last day is its read day, so the running cycle closes on the
-  // next scheduled read; off the schedule, after the usual cycle length.
-  const scheduled = nextScheduledRead(addDays(win.start, -1));
-  const endEst = scheduled || addDays(win.start, typicalCycleLen(bills) - 1);
-  const cycleLen = daysBetween(win.start, endEst) + 1;
-  const elapsed = daysBetween(win.start, days[days.length - 1].day) + 1;
   const usage = days.reduce((s, d) => s + d.value, 0);
   const cost = days.some((d) => d.hasCost) ? days.reduce((s, d) => s + d.cost, 0) : null;
+  const elapsed = daysBetween(win.start, days[days.length - 1].day) + 1;
+  const facts = { usage, cost, elapsed, unit: intervalFor("daily")?.unit || "kWh" };
+  if (win.bill) return { ...facts, landUsage: win.bill.usage, landCost: win.bill.total_amount_usd };
   // Pace over the time the data really spans: the newest day counts only as
   // far as its reads go, not as a whole day.
   const paced = elapsed - 1 + dayCoverage(days[days.length - 1].day);
-  const projUsage = paced > 0 ? (usage / paced) * cycleLen : null;
+  const landUsage = paced > 0 ? (usage / paced) * cycleLen(win) : null;
+  const lastBill = meteredBills().at(-1);
   const rate = lastBill ? lastBill.total_amount_usd / lastBill.usage : null;
-  return {
-    win, elapsed, cycleLen, scheduled: !!scheduled,
-    endEst,
-    usage, cost, projUsage,
-    projCost: projUsage != null && rate != null ? projUsage * rate : null,
-    vsLastPct: projUsage != null && lastBill ? ((projUsage - lastBill.usage) / lastBill.usage) * 100 : null,
-    lastBill,
-    unit: intervalFor("daily")?.unit || "kWh",
-  };
+  return { ...facts, landUsage, landCost: landUsage != null && rate != null ? landUsage * rate : null };
 }
 
 // Always-on (phantom) load: the 5th-percentile bucket of the last week of
@@ -507,42 +500,31 @@ function localToday() {
   return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
 }
 
-// When the running cycle closes, judged against today's date, so the
-// readout and the calendar always agree. A scheduled read is a known date,
-// past or future; an estimate that has passed is unknown ("any day now").
-function closing(facts, today = localToday()) {
-  const day = facts.endEst;
-  const when = day > today ? "future" : day === today ? "today"
-    : facts.scheduled ? "past" : "unknown";
-  return { day: when === "unknown" ? null : day, when };
-}
-
-function renderCalendar(win, facts) {
+function renderCalendar(win) {
   const cost = state.metric === "cost";
   const unit = intervalFor("daily").unit;
   const amount = (d) => (cost ? (d.hasCost ? d.cost : null) : d.value);
   const days = new Map(windowDays(win).map((d) => [d.day, d]));
   const today = localToday();
-  // A billed cycle ends exactly; the running one on its closing day, unmarked
-  // when that is unknown.
-  const closeDay = facts ? closing(facts, today).day : win.end;
-  const end = closeDay && closeDay > win.end ? closeDay : win.end;
+  // The closing day is marked unless it is overdue (so unknown); until the
+  // bill confirms it, it is dashed.
+  const closeDay = win.overdue ? null : win.end;
   const newest = dayList().at(-1);
   const covered = dayCoverage(newest) * 24;
-  const partial = win.current && covered < 24 ? newest : null;
+  const partial = covered < 24 ? newest : null;
   // Shading is relative to the cycle's own typical day and saturates at 2.5×
   // it, so one extreme day doesn't wash out the difference between the rest.
   const full = 2.5 * median([...days.values()]
     .filter((d) => d.day !== partial).map(amount).filter((v) => v != null));
   const first = addDays(win.start, -dayDate(win.start).getDay());
-  const count = Math.ceil((daysBetween(first, end) + 1) / 7) * 7;
+  const count = Math.ceil((daysBetween(first, win.end) + 1) / 7) * 7;
 
   let html = "";
   for (let i = 0; i < count; i++) {
     const day = addDays(first, i);
     const dom = +day.slice(8);
     const date = `<span class="d-date">${i === 0 || dom === 1 ? esc(fmtDay(day)) : dom}</span>`;
-    if (day < win.start || day > end) {
+    if (day < win.start || day > win.end) {
       html += `<div class="day out">${date}</div>`;
       continue;
     }
@@ -552,14 +534,14 @@ function renderCalendar(win, facts) {
     const cls = ["day", d ? "has" : "open"];
     if (day === today) cls.push("today");
     if (day === state.selectedDay) cls.push("sel");
-    if (day === closeDay) cls.push("end", win.current ? "est" : "");
+    if (day === closeDay) cls.push("end", win.bill ? "" : "est");
     if (flags.length) {
       cls.push("flag");
       if (flags.some((f) => f.date === day)) cls.push("flag-a");
       if (flags.some((f) => (f.end_date || f.date) === day)) cls.push("flag-z");
     }
     // One note per cell: the cycle's ends, else how far today's reads go.
-    const mark = day === closeDay ? `<i>bill </i>${win.current && closeDay >= today ? "closes" : "closed"}`
+    const mark = day === closeDay ? `<i>bill </i>${closeDay >= today ? "closes" : "closed"}`
       : day === win.start ? "day 1"
       : day === partial ? `<i>to </i>${esc(clockLabel(`${pad2(Math.floor(covered))}:${pad2(Math.round((covered % 1) * 60))}`))}` : "";
     const ran = [...new Set(loadsOn(day).map((l) => shortLoad(l.name)))];
@@ -605,11 +587,10 @@ function renderTrend(win, facts) {
   const mine = windowDays(win);
   const prev = cycleWindows()[state.cycleIdx + 1] || null;
   const theirs = prev ? windowDays(prev) : [];
-  const prevLen = prev ? daysBetween(prev.start, prev.end) + 1 : 0;
+  const prevLen = prev ? cycleLen(prev) : 0;
   // The previous cycle is only a fair reference when its days are all there.
   const hasPrev = theirs.length > 0 && theirs.length >= prevLen - 1;
-  const ownLen = Math.max(facts ? facts.cycleLen : 0, daysBetween(win.start, win.end) + 1);
-  const n = Math.max(ownLen, hasPrev ? prevLen : 0);
+  const n = Math.max(cycleLen(win), hasPrev ? prevLen : 0);
   const axis = Array.from({ length: n }, (_, i) => addDays(win.start, i));
 
   // Running totals by day-of-cycle.
@@ -626,8 +607,9 @@ function renderTrend(win, facts) {
   const cum = running(mine, win.start);
   const ref = hasPrev ? running(theirs, prev.start) : null;
   const tip = daysBetween(win.start, mine[mine.length - 1].day);
-  const projected = facts ? (cost ? facts.projCost : facts.projUsage) : null;
-  const endIdx = facts ? facts.cycleLen - 1 : tip;
+  // A cycle still to be billed runs on to its end on the meter's pace.
+  const projected = win.bill ? null : cost ? facts.landCost : facts.landUsage;
+  const endIdx = cycleLen(win) - 1;
 
   const series = [];
   const line = (id, data, color, extra) => series.push({
@@ -645,7 +627,7 @@ function renderTrend(win, facts) {
     line("ref", ref, t.ref, {
       lineStyle: { color: t.ref, width: 1.5 },
       markPoint: {
-        ...note(last, ref[last], win.current ? "last cycle" : "cycle before",
+        ...note(last, ref[last], isRunning(win) ? "last cycle" : "cycle before",
           // above its line's end, or below when this cycle's line runs over it
           { position: "left", offset: [4, ref[last] >= (projected ?? cum[tip]) ? -11 : 20],
             color: t.muted, fontSize: 11.5 }),
@@ -670,7 +652,7 @@ function renderTrend(win, facts) {
   line("pace", cum, t.ink, {
     z: 3,
     markPoint: {
-      ...note(tip, cum[tip], facts
+      ...note(tip, cum[tip], !win.bill
         ? `{b|${fmtNum(facts.usage, 0)} ${unit}${facts.cost != null ? ` · ${fmtUsd(facts.cost, 0)}` : ""}} so far` : "",
         { position: late ? "left" : "right", offset: late ? [-2, -13] : [2, 13] }),
       itemStyle: { color: t.ink, borderColor: t.page, borderWidth: 1.5 },
@@ -715,62 +697,58 @@ function renderTrend(win, facts) {
   }, REPLACE);
 }
 
-// The cycle in words: when it closes and how long is left, where the bill
-// lands (projected for the running cycle, billed for a finished one), and
-// how that compares with the cycle before.
+// The cycle in words: when it closes and how long is left, where it lands
+// (the bill, else projected — just what was metered once its data is all
+// in), and how that compares with the cycle before.
 function renderReadout(win, facts, prev) {
-  const unit = intervalFor("daily").unit;
+  const today = localToday();
+  const running = isRunning(win, today);
+  const len = cycleLen(win);
   const long = { weekday: "short", month: "short", day: "numeric" };
-  const len = daysBetween(win.start, win.end) + 1;
-  $("cycle-title").textContent = win.current ? "This cycle" : `${fmtDay(win.start)} – ${fmtDay(win.end)}`;
-  $("cycle-sub").textContent = facts ? `${fmtDay(win.start)} – ${fmtDay(facts.endEst)}` : win.bill ? "billed" : "";
+  const range = `${fmtDay(win.start)} – ${fmtDay(win.end)}`;
+  // Calendar months (no bills at all) never get one.
+  const pending = !win.bill && meteredBills().length > 0;
+  $("cycle-title").textContent = running ? "This cycle" : range;
+  $("cycle-sub").textContent = running ? range : win.bill ? "billed" : pending ? "bill not posted yet" : "metered";
   const wins = cycleWindows();
   $("cycle-prev").disabled = state.cycleIdx >= wins.length - 1;
   $("cycle-next").disabled = state.cycleIdx <= 0;
 
-  const today = localToday();
-  const close = facts ? closing(facts, today) : null;
-  const about = facts && !facts.scheduled ? "about " : "";
-  const left = facts ? daysBetween(today, facts.endEst) : 0;
-  $("closes").innerHTML = !close ? `Closed <b>${esc(fmtDay(win.end, { ...long, year: "numeric" }))}</b>`
-    : close.when === "future" ? `Closes ${about}<b>${esc(fmtDay(close.day, long))}</b>`
-    : close.when === "today" ? `Closes ${about}<b>today</b>`
-    : close.when === "past" ? `Closed <b>${esc(fmtDay(close.day, long))}</b>`
-    : "Due to close <b>any day now</b>";
-  $("closes-sub").textContent = !close ? `${len} days`
-    : close.when === "future"
-      ? `${left} ${left === 1 ? "day" : "days"} left · day ${facts.elapsed} of ${about}${facts.cycleLen}`
-    : close.when === "unknown" ? `day ${facts.elapsed} · cycles usually run about ${facts.cycleLen}`
-    : `${facts.cycleLen}-day cycle · bill not posted yet`;
+  const about = win.guess ? "about " : "";
+  const left = daysBetween(today, win.end);
+  [$("closes").innerHTML, $("closes-sub").textContent] =
+    win.overdue ? ["Due to close <b>any day now</b>",
+      `day ${facts.elapsed} · cycles usually run about ${typicalCycleLen(meteredBills())}`]
+    : left > 0 ? [`Closes ${about}<b>${esc(fmtDay(win.end, long))}</b>`,
+      `${left} ${left === 1 ? "day" : "days"} left · day ${facts.elapsed} of ${about}${len}`]
+    : left === 0 ? [`Closes ${about}<b>today</b>`, `${len}-day cycle`]
+    : [`Closed <b>${esc(fmtDay(win.end, pending ? long : { ...long, year: "numeric" }))}</b>`,
+      pending ? `${len}-day cycle · bill not posted yet` : `${len} days`];
 
-  const big = $("land-big"), delta = $("land-delta"), refEl = $("land-ref");
-  let vs = null;
-  if (facts) {
-    big.innerHTML = facts.projCost != null
-      ? `~${esc(fmtUsd(facts.projCost, 0))}`
-      : `~${esc(fmtNum(facts.projUsage, 0))} <small>${esc(unit)}</small>`;
-    $("land-line").textContent = facts.projCost != null
-      ? `projected bill · ~${fmtNum(facts.projUsage, 0)} ${unit}` : "projected";
-    vs = facts.vsLastPct;
-  } else if (win.bill) {
-    const b = win.bill;
-    big.textContent = fmtUsd(b.total_amount_usd);
-    $("land-line").textContent = `billed · ${fmtNum(b.usage, 0)} ${b.unit}` +
-      (b.estimated ? " (estimated read)" : "") + ` · ${fmtUsd(b.total_amount_usd / b.usage)}/${b.unit}`;
-    if (prev && prev.bill) vs = ((b.usage - prev.bill.usage) / prev.bill.usage) * 100;
-  } else {
-    const metered = windowDays(win).reduce((sum, d) => sum + d.value, 0);
-    big.innerHTML = `${esc(fmtNum(metered, 0))} <small>${esc(unit)}</small>`;
-    $("land-line").textContent = "metered";
-  }
+  const unit = facts.unit;
+  const b = win.bill;
+  const complete = !running && facts.elapsed >= len;
+  $("land-big").innerHTML = facts.landCost != null
+    ? `${b ? "" : "~"}${esc(fmtUsd(facts.landCost, b ? 2 : 0))}`
+    : `${b ? "" : "~"}${esc(fmtNum(facts.landUsage, 0))} <small>${esc(unit)}</small>`;
+  $("land-line").textContent = b
+    ? `billed · ${fmtNum(b.usage, 0)} ${b.unit}` + (b.estimated ? " (estimated read)" : "") +
+      ` · ${fmtUsd(b.total_amount_usd / b.usage)}/${b.unit}`
+    : `${complete ? "metered" : "projected"}${facts.landCost != null ? ` · ~${fmtNum(facts.landUsage, 0)} ${unit}` : ""}`;
+
+  // Against the cycle before: its bill, else its own projection.
+  const ref = prev ? cycleFacts(prev) : null;
+  const vs = ref && ref.landUsage ? ((facts.landUsage - ref.landUsage) / ref.landUsage) * 100 : null;
   const shown = vs != null && Number.isFinite(vs);
-  const which = win.current ? "last bill" : "the bill before";
+  const which = running ? "last cycle" : "the cycle before";
+  const delta = $("land-delta");
   delta.className = "land-delta " + (shown ? (vs > 0 ? "bad" : "good") : "");
   delta.textContent = shown ? `${Math.abs(vs).toFixed(0)}% ${vs > 0 ? "over" : "under"} ${which}` : "";
-  refEl.hidden = !(prev && prev.bill);
-  if (prev && prev.bill) {
-    refEl.textContent = (shown ? "" : which + " ") +
-      `${fmtUsd(prev.bill.total_amount_usd)} · ${fmtNum(prev.bill.usage, 0)} ${prev.bill.unit}`;
+  $("land-ref").hidden = !ref;
+  if (ref) {
+    const t = prev.bill ? "" : "~";
+    $("land-ref").textContent = (shown ? "" : which + " ") +
+      (ref.landCost != null ? `${t}${fmtUsd(ref.landCost)} · ` : "") + `${t}${fmtNum(ref.landUsage, 0)} ${unit}`;
   }
 }
 
@@ -1062,8 +1040,8 @@ function renderMain() {
   const win = state.data && currentWin();
   $("cycle").hidden = !win;
   if (!win) { $("day-band").hidden = true; return; }
-  const facts = win.current ? cycleFacts() : null;
-  renderCalendar(win, facts);
+  const facts = cycleFacts(win);
+  renderCalendar(win);
   renderReadout(win, facts, cycleWindows()[state.cycleIdx + 1] || null);
   renderTrend(win, facts);
   renderDay();
