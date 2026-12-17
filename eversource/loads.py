@@ -23,9 +23,11 @@ Two passes find them.
    back. On the house net of measured devices (so the fridge's own cycling is
    out), bursts above the idle floor that are at most CYCLE_GAP apart chain
    into one session, gaps included. A chain counts if it has CYCLE_MIN_BURSTS
-   bursts with one reaching CYCLE_PEAK_KW, or holds a heater/AC run. Anything
-   bigger than the heater, a dishwasher run, or a not-yet-named run breaks a
-   chain.
+   bursts with one reaching CYCLE_PEAK_KW, or holds a heater/AC run. Once the
+   room is warm the heater can rest for a couple of hours (overnight, after a
+   day of heating), so sessions at most BRIDGE_GAP apart join into one.
+   Anything bigger than the heater, a dishwasher run, or a not-yet-named run
+   breaks a chain and keeps sessions apart.
 
 These are guesses from shape, not measurements; anything that does not match
 is left unnamed.
@@ -59,6 +61,7 @@ IDLE_SPAN = 48  # slots either side (12 h) whose lowest read is the idle floor
 CYCLE_GAP = 6  # off slots (1½ h) at most between bursts of one session
 CYCLE_MIN_BURSTS = 3
 CYCLE_PEAK_KW = 0.3  # one burst must reach this: the heater for half a slot
+BRIDGE_GAP = 12  # off slots (3 h) at most between two sessions that join
 
 STEADY_BY_MONTH = {
     **dict.fromkeys((6, 7, 8), "window AC"),
@@ -119,6 +122,22 @@ def _runs(times: list[datetime], kws: list[float]) -> list[tuple[Span, str | Non
     ]
 
 
+def _link(
+    times: list[datetime], groups: list[list[Span]], blocked: list[bool], max_off: int
+) -> list[list[Span]]:
+    """Join consecutive groups of bursts at most `max_off` idle slots apart."""
+    linked: list[list[Span]] = []
+    for group in groups:
+        if linked:
+            end, start = linked[-1][-1][1], group[0][0]
+            off = (times[start] - times[end - 1]) // STEP - 1
+            if off <= max_off and not any(blocked[end:start]):
+                linked[-1] += group
+                continue
+        linked.append(list(group))
+    return linked
+
+
 def _sessions(
     times: list[datetime],
     kws: list[float],
@@ -134,29 +153,26 @@ def _sessions(
         times, [a >= BURST_KW and not b for a, b in zip(above, blocked, strict=True)]
     )
 
-    chains: list[list[Span]] = []
-    for burst in bursts:
-        if chains:
-            prev = chains[-1][-1][1]
-            off = (times[burst[0]] - times[prev - 1]) // STEP - 1
-            if off <= CYCLE_GAP and not any(blocked[prev : burst[0]]):
-                chains[-1].append(burst)
-                continue
-        chains.append([burst])
-
-    sessions = []
-    for chain in chains:
+    def held(chain: list[Span]) -> set[str]:
         first, last = chain[0][0], chain[-1][1]
-        held = {
-            name
-            for (i, j), name in runs
-            if name in THERMOSTAT and i < last and j > first
-        }
-        peak = max(above[first:last])
-        if held or (len(chain) >= CYCLE_MIN_BURSTS and peak >= CYCLE_PEAK_KW):
-            month = times[first].month
-            name = "space heater" if "space heater" in held else steady_load_name(month)
-            sessions.append((chain, name))
+        return {n for (i, j), n in runs if n in THERMOSTAT and i < last and j > first}
+
+    chains = [
+        chain
+        for chain in _link(times, [[b] for b in bursts], blocked, CYCLE_GAP)
+        if held(chain)
+        or (
+            len(chain) >= CYCLE_MIN_BURSTS
+            and max(above[chain[0][0] : chain[-1][1]]) >= CYCLE_PEAK_KW
+        )
+    ]
+    sessions = []
+    for chain in _link(times, chains, blocked, BRIDGE_GAP):
+        month = times[chain[0][0]].month
+        name = (
+            "space heater" if "space heater" in held(chain) else steady_load_name(month)
+        )
+        sessions.append((chain, name))
     return sessions
 
 
