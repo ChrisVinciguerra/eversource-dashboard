@@ -27,6 +27,7 @@ from .devices import (
     fit_patterns,
     load_devices,
     overlap_entries,
+    slot_kwh,
 )
 from .flags import compute_flags
 from .loads import detect_loads
@@ -205,6 +206,9 @@ def build_payload() -> Json:
                 meter[key] = meter.get(key, 0.0) + float(value)
         cap_to_meter(devices, meter)
         fit_patterns(devices, meter)
+    device_kwh = {
+        key: sum(slot_kwh(device, key) for device in devices) for key in meter
+    }
 
     intervals: Json = {}
     rates: dict[str, dict[str, float] | None] = {}
@@ -240,7 +244,7 @@ def build_payload() -> Json:
     return {
         "intervals": intervals,
         "flags": flags,
-        "loads": detect_loads(meter),
+        "loads": detect_loads(meter, device_kwh),
         "monthly": _records(data.get("monthly")),
         "bills": _records(bills),
         "last_read": cutoff,
